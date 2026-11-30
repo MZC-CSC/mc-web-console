@@ -12,9 +12,16 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
-// AuthMiddleware 인증 미들웨어 (기본 모드)
+// AuthMiddleware /api/auth/{validate,logout,userinfo} 인증 미들웨어
+// - MC_WEB_CONSOLE_USE_IAM=true: 프록시 라우트와 같은 검증(ProxyAuthMiddleware). role은 설정하지 않는다
+// - false: 로컬 발급 토큰(HS256) 검증 + DB 세션 확인
 func AuthMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
+	iamAuth := ProxyAuthMiddleware(next)
 	return func(c echo.Context) error {
+		if cfg, _ := c.Get("config").(*config.Config); cfg != nil && cfg.MCIAM.Use {
+			return iamAuth(c)
+		}
+
 		// Authorization 헤더에서 토큰 추출
 		token := extractToken(c)
 		if token == "" {
