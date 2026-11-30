@@ -75,9 +75,10 @@ func App() *echo.Echo {
 
 		// API proxy (wildcard routing)
 		api := app.Group("/api")
-		// Specific handlers must be registered before the wildcard
-		api.POST("/mc-infra-manager/PostFileToInfra", PostFileToInfraHandler)
-		api.POST("/mc-infra-manager/PostCmdInfra", PostCmdInfraHandler)
+		// Specific handlers must be registered before the wildcard.
+		// They bypass the API server, so the user token is verified per request here.
+		api.POST("/mc-infra-manager/PostFileToInfra", PostFileToInfraHandler, requireVerifiedUser)
+		api.POST("/mc-infra-manager/PostCmdInfra", PostCmdInfraHandler, requireVerifiedUser)
 		api.Any("/*", ApiCaller)
 
 		// Static file serving - serve webpack build output from public directory
