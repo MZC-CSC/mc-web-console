@@ -238,11 +238,6 @@
               </div>
             </div>
             <div class="card-body">
-              <!-- ALL 프로토콜 규칙 경고 (백엔드 UpdateFirewallRules가 ALL 프로토콜을 지원하지 않아 저장 시 500 발생) -->
-              <div id="edit-sg-all-warning" class="alert alert-warning d-none mb-3">
-                이 SecurityGroup에는 <code>ALL</code> 프로토콜 규칙이 있어 현재 저장(Save)이 불가능합니다.
-                (백엔드가 Update 시 <code>ALL</code> 프로토콜의 포트 검증을 지원하지 않는 알려진 문제)
-              </div>
               <!-- 사용 중 경고 (규칙 변경이 연관 Node에 즉시 적용됨) -->
               <div id="edit-sg-inuse-warning" class="alert alert-info d-none mb-3"></div>
               <!-- Read-only 정보 -->
