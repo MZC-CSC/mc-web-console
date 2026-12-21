@@ -347,7 +347,8 @@ async function pollOnce(job) {
       GET_REQUEST_URL,
       { pathParams: { reqId: job.requestId } },
       undefined,
-      { loaderType: 'none' }
+      // 2.5초마다 반복하는 조회 — 실패해도 다음 주기에 다시 확인하므로 오류 toast 를 띄우지 않는다
+      { loaderType: 'none', silentAllErrors: true }
     );
 
     const statusCode = response && response.status;
