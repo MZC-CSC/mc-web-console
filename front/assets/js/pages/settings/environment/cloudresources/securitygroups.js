@@ -281,12 +281,6 @@ export async function triggerEditSelected() {
 
 // ─── Edit Mode ────────────────────────────────────────────────────────────
 
-// tumblebug UpdateFirewallRules(securitygroup.go:788)는 ICMP만 포트 검증을 건너뛰고
-// ALL은 예외 처리가 빠져 있어, ALL 규칙이 있는 SG는 Update 호출 시 항상 500이 난다 (Create는 정상 허용).
-function _hasUnsupportedAllRule(rules) {
-    return (rules || []).some(r => String(r.Protocol || r.protocol || '').toUpperCase() === 'ALL');
-}
-
 export function showEditMode() {
     const selected = AppState.resources.selected;
     if (!selected) return;
@@ -306,11 +300,6 @@ export function showEditMode() {
     }
 
     const rules = selected.firewallRules || selected.securityRuleList || [];
-    const blocked = _hasUnsupportedAllRule(rules);
-    document.getElementById('edit-sg-all-warning')?.classList.toggle('d-none', !blocked);
-    const saveBtn = document.getElementById('edit-save-btn');
-    if (saveBtn) saveBtn.disabled = blocked;
-
     _renderEditRuleTable(rules);
 
     document.getElementById('view-mode-cards')?.classList.remove('show');
@@ -416,13 +405,6 @@ export async function saveSG() {
 
     const { rules: firewallRules, ruleError } = _collectRuleRows('edit-sg-rule-list');
 
-    if (_hasUnsupportedAllRule(firewallRules)) {
-        webconsolejs['partials/layout/modal'].commonShowDefaultModal(
-            'Not Supported',
-            'This SecurityGroup contains an ALL protocol rule. Saving is currently blocked because the backend rejects ALL protocol rules on update (known limitation).'
-        );
-        return;
-    }
     if (ruleError) {
         showToast(TOAST_TYPES.WARNING, 'TCP/UDP rules require From Port, To Port, and CIDR.');
         return;
