@@ -19,6 +19,16 @@ const PENDING_SCALING_KEY = "mcmp_pending_k8s_scaling_jobs";
 const NODEGROUP_CONTROLLER = "/api/mc-infra-manager/PostK8sNodeGroup";
 const POLL_DEFAULTS = { intervalMs: 5000, timeoutMs: 180000 };
 
+// 이미 보낸 NodeGroup 생성 요청의 결과를 확인하는 간격과 제한 시간
+//   limitMs: tumblebug 이 spider 의 NodeGroup 생성 응답을 기다리는 최대 시간(AddK8sNodeGroup 20분)과 같다.
+//     EKS 는 약 2분이지만 더 오래 걸리는 CSP 가 있고, 20분이 지나면 서버 쪽 처리도 끝나 있다.
+//     요청 기록(GetRequest)은 30분 뒤 지워지므로, 이 시간 안의 "기록 없음"만 미도착의 근거가 된다.
+//   minWaitMs: 제한 시간이 지난 뒤 재개해도 이만큼은 확인한다(일시적인 조회 실패 대비).
+//   graceMs: 보낸 직후에는 요청이 아직 전달 중일 수 있어 "기록 없음"을 근거로 쓰지 않는다.
+const NODEGROUP_CONFIRM = { intervalMs: 10000, limitMs: 20 * 60 * 1000, minWaitMs: 2 * 60 * 1000, graceMs: 60000 };
+// 미도착 판정에 필요한 연속 확인 횟수
+const NOT_DELIVERED_CONFIRMATIONS = 2;
+
 // 같은 탭에서 같은 작업이 두 번 도는 것을 막는다
 const activeKeys = new Set();
 let nodeGroupQueueRunning = false;
@@ -59,8 +69,8 @@ function dropJob(key, job) {
 }
 
 // ── 화면 연동 (있을 때만) ───────────────────────────────────────────────────
-function toast(message, type) {
-  webconsolejs["common/util"]?.showToast(message, type);
+function toast(message, type, duration) {
+  webconsolejs["common/util"]?.showToast(message, type, duration);
 }
 
 function refreshK8sList() {
@@ -76,6 +86,10 @@ function trackedOptions(operationId, label) {
   return helper.beginTrackedRequest(operationId, label).httpOptions;
 }
 
+function requestIdOf(options) {
+  return options?.headers?.["x-request-id"] || null;
+}
+
 async function post(controller, data, options) {
   return await webconsolejs["common/api/http"].commonAPIPost(controller, data, false, options);
 }
@@ -85,10 +99,10 @@ function okStatus(response) {
 }
 
 // ── 조회 (진행 판정용) ──────────────────────────────────────────────────────
-async function fetchNodeGroups(job) {
+async function fetchNodeGroups(job, options = {}) {
   const response = await post("/api/mc-infra-manager/GetK8sCluster", {
     pathParams: { nsId: job.nsId, k8sClusterId: job.clusterId },
-  }, { loaderType: "none" });
+  }, Object.assign({ loaderType: "none" }, options));
   return (response && response.data && response.data.responseData
     && response.data.responseData.k8sNodeGroupList) || [];
 }
@@ -131,13 +145,77 @@ export function enqueueNodeGroupCreates(nsId, clusterId, configs) {
   runNodeGroupQueue();
 }
 
-async function nodeGroupExists(job) {
+// NodeGroup 이 클러스터에 있는지 — "present" | "absent" | "unknown"
+// 생성 중에는 이 조회가 90초 넘게 걸려 504 로 끝나기도 한다. 조회 실패는 "없음"이 아니다.
+async function checkNodeGroupPresence(job) {
   try {
-    const list = await fetchNodeGroups(job);
-    return list.some((ng) => ng && ng.name === job.nodeGroupName);
+    const list = await fetchNodeGroups(job, { silentAllErrors: true });
+    return list.some((ng) => ng && ng.name === job.nodeGroupName) ? "present" : "absent";
   } catch (error) {
-    console.error("Failed to check existing NodeGroups:", error);
-    return false;
+    console.warn("Could not check existing NodeGroups:", error?.message);
+    return "unknown";
+  }
+}
+
+function normalizeRequestStatus(status) {
+  const value = String(status || "").toLowerCase();
+  return ["handling", "success", "error"].includes(value) ? value : "unknown";
+}
+
+// 콘솔 API 의 요청 기록. 콘솔 API 는 tumblebug 으로 넘기기 직전에 기록을 남기므로,
+// 기록이 있으면 요청이 콘솔 API 까지는 도착한 것이다. 조회가 실패하면 "unknown".
+async function checkConsoleRecord(requestId) {
+  const response = await webconsolejs["common/api/http"].commonAPIGet(
+    "/api/async-requests?limit=20&q=" + encodeURIComponent(requestId));
+  const items = response?.status === 200 ? response.data?.responseData?.items : null;
+  if (!Array.isArray(items)) return "unknown";
+  const row = items.find((item) => item && item.requestId === requestId);
+  return row ? normalizeRequestStatus(row.status) : "notReceived";
+}
+
+// 보낸 요청의 처리 상태 — "handling" | "success" | "error" | "notReceived" | "unknown"
+// tumblebug 은 요청을 받는 즉시 Handling 으로 기록하고, 처리가 끝나면 Success/Error 로 바꾼다.
+async function checkSentRequest(job) {
+  if (!job.requestId) return "unknown";
+  try {
+    const response = await post("/api/mc-infra-manager/GetRequest", {
+      pathParams: { reqId: job.requestId },
+    }, { loaderType: "none", silentAllErrors: true });
+    return normalizeRequestStatus(response?.data?.responseData?.status);
+  } catch (error) {
+    // 404 는 "API not found" 로도 온다 — tumblebug 이 기록이 없다고 답한 경우만 근거로 쓴다
+    const noRecord = error?.response?.status === 404
+      && /request id not found/i.test(String(error.response.data?.responseData?.message || ""));
+    return noRecord ? await checkConsoleRecord(job.requestId) : "unknown";
+  }
+}
+
+// 이미 보낸 생성 요청의 결과를 기다린다 — "created" | "failed" | "notDelivered" | "unconfirmed"
+// 다시 보내도 되는 것은 "notDelivered" 뿐이다: tumblebug 과 콘솔 API 양쪽에 요청 기록이 없고,
+// 클러스터 조회도 성공했는데 NodeGroup 이 없는 상태가 연속으로 확인된 경우.
+async function confirmSentNodeGroup(job) {
+  const conf = Object.assign({}, NODEGROUP_CONFIRM, window.__k8sNodeGroupConfirm);
+  const deadline = Math.max(job.sentAt + conf.limitMs, Date.now() + conf.minWaitMs);
+  let notDelivered = 0;
+  for (;;) {
+    const request = await checkSentRequest(job);
+    if (request === "success") return "created";
+    if (request === "error") return "failed";
+    // 처리 중이면 클러스터는 조회하지 않는다 — 생성이 끝날 때까지 응답이 막힌다
+    if (request !== "handling") {
+      const presence = await checkNodeGroupPresence(job);
+      if (presence === "present") return "created";
+
+      const elapsed = Date.now() - job.sentAt;
+      const isEvidence = request === "notReceived" && presence === "absent"
+        && elapsed >= conf.graceMs && elapsed < conf.limitMs;
+      notDelivered = isEvidence ? notDelivered + 1 : 0;
+      if (notDelivered >= NOT_DELIVERED_CONFIRMATIONS) return "notDelivered";
+    } else {
+      notDelivered = 0;
+    }
+    if (Date.now() + conf.intervalMs > deadline) return "unconfirmed";
+    await new Promise((resolve) => setTimeout(resolve, conf.intervalMs));
   }
 }
 
@@ -147,6 +225,7 @@ async function runNodeGroupQueue() {
 
   const created = [];
   const failed = [];
+  const unconfirmed = [];
   try {
     for (;;) {
       const job = readJobs(PENDING_NODEGROUP_KEY).find((j) => !activeKeys.has(jobKey(j)));
@@ -155,17 +234,22 @@ async function runNodeGroupQueue() {
       const key = jobKey(job);
       activeKeys.add(key);
       try {
-        // 이전 시도가 서버에서는 끝났을 수 있다 — 다시 보내면 중복 생성이 된다
-        if (job.sentAt && await nodeGroupExists(job)) {
-          created.push(job.nodeGroupName);
-          continue;
+        // 이미 보낸 요청은 서버에서 계속 처리된다 — 도착하지 않은 것이 확인될 때만 다시 보낸다
+        if (job.sentAt) {
+          const result = await confirmSentNodeGroup(job);
+          if (result === "created") { created.push(job.nodeGroupName); continue; }
+          if (result === "failed") { failed.push(job.nodeGroupName); continue; }
+          if (result === "unconfirmed") { unconfirmed.push(job.nodeGroupName); continue; }
+          console.warn("NodeGroup request never reached the server, sending it again:", job.nodeGroupName);
         }
-        upsertJob(PENDING_NODEGROUP_KEY, Object.assign({}, job, { sentAt: Date.now() }));
+        const options = trackedOptions("PostK8sNodeGroup", "K8s NG create: " + job.nodeGroupName);
+        upsertJob(PENDING_NODEGROUP_KEY,
+          Object.assign({}, job, { sentAt: Date.now(), requestId: requestIdOf(options) }));
 
         const response = await post(NODEGROUP_CONTROLLER, {
           pathParams: { nsId: job.nsId, k8sClusterId: job.clusterId },
           request: job.config,
-        }, trackedOptions("PostK8sNodeGroup", "K8s NG create: " + job.nodeGroupName));
+        }, options);
 
         if (okStatus(response)) created.push(job.nodeGroupName);
         else { console.error("NodeGroup creation failed:", job.nodeGroupName, response); failed.push(job.nodeGroupName); }
@@ -181,9 +265,13 @@ async function runNodeGroupQueue() {
     nodeGroupQueueRunning = false;
   }
 
-  if (created.length === 0 && failed.length === 0) return;
-  if (failed.length === 0) toast("NodeGroup creation completed (" + created.length + ")", "success");
-  else toast("Failed to create NodeGroup: " + failed.join(", "), "error");
+  if (created.length === 0 && failed.length === 0 && unconfirmed.length === 0) return;
+  if (unconfirmed.length > 0) {
+    toast("Could not confirm whether NodeGroup was created: " + unconfirmed.join(", ")
+      + ". Check its status in K8s Workloads before adding it again.", "warning", 15000);
+  }
+  if (failed.length > 0) toast("Failed to create NodeGroup: " + failed.join(", "), "error");
+  else if (created.length > 0) toast("NodeGroup creation completed (" + created.length + ")", "success");
   refreshK8sList();
 }
 

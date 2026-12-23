@@ -81,6 +81,12 @@ export async function commonAPIPost(url, data, attempt, options = {}) {
   // options.sensitive: 응답에 비밀값(임시자격증명, private key 등)이 들어 있는 호출 — 요청/응답 본문을 콘솔에 남기지 않는다
   const sensitive = options.sensitive === true;
 
+  // options.silentAllErrors: 백그라운드에서 반복하는 상태 확인용 — 네트워크 오류를 포함해 오류 toast 를 띄우지 않는다.
+  // (silentErrors 는 HTTP 오류만 억제한다.) 세션 만료 안내와 throw 는 그대로다.
+  const errorToast = (message, type) => {
+    if (options.silentAllErrors !== true) webconsolejs["common/util"].showToast(message, type);
+  };
+
   console.log("#### commonAPIPost");
   console.log("Request URL :", url);
   console.log("Request Data :", sensitive ? "[redacted]" : JSON.stringify(data));
@@ -148,7 +154,7 @@ export async function commonAPIPost(url, data, attempt, options = {}) {
     
     if (!attempt || attempt === undefined) {
       if (error.response && error.response.status === 429) {
-        webconsolejs["common/util"].showToast("Too many requests. Please try again later.", 'warning');
+        errorToast("Too many requests. Please try again later.", 'warning');
         // Loader 종료 / End loader
         if (loaderType === 'toast' && toastId) {
           hideAPIProgressToast(toastId, false);
@@ -204,7 +210,7 @@ export async function commonAPIPost(url, data, attempt, options = {}) {
           deactivePageLoader();
         }
         if (!options.silentErrors) {
-          webconsolejs["common/util"].showToast("Insufficient permissions. Please contact your administrator.", 'error');
+          errorToast("Insufficient permissions. Please contact your administrator.", 'error');
         }
         throw error;
       }
@@ -218,7 +224,7 @@ export async function commonAPIPost(url, data, attempt, options = {}) {
         }
         // 호출부가 서버 메시지를 직접 노출하는 경우(options.suppressErrorToast) 일반 문구로 덮지 않는다.
         if (!options.suppressErrorToast && !options.silentErrors) {
-          webconsolejs["common/util"].showToast("Server error occurred. Please try again later.", 'error');
+          errorToast("Server error occurred. Please try again later.", 'error');
         }
         throw error;
       }
@@ -241,18 +247,18 @@ export async function commonAPIPost(url, data, attempt, options = {}) {
     if (!error.response) {
       // 네트워크 오류 (서버에 연결할 수 없음)
       if (error.code === 'ECONNABORTED') {
-        webconsolejs["common/util"].showToast("Request timeout. Please check your network connection and try again.", 'error');
+        errorToast("Request timeout. Please check your network connection and try again.", 'error');
       } else if (error.code === 'ERR_NETWORK') {
-        webconsolejs["common/util"].showToast("Network connection failed. Please check your internet connection and try again.", 'error');
+        errorToast("Network connection failed. Please check your internet connection and try again.", 'error');
       } else {
-        webconsolejs["common/util"].showToast("An error occurred while processing the request: " + error.message, 'error');
+        errorToast("An error occurred while processing the request: " + error.message, 'error');
       }
     } else {
       // HTTP 에러가 있지만 위에서 처리되지 않은 경우
       if (error.response.status) {
-        webconsolejs["common/util"].showToast("An error occurred while processing the request. (Status code: " + error.response.status + ")", 'error');
+        errorToast("An error occurred while processing the request. (Status code: " + error.response.status + ")", 'error');
       } else {
-        webconsolejs["common/util"].showToast("An error occurred while processing the request: " + error.message, 'error');
+        errorToast("An error occurred while processing the request: " + error.message, 'error');
       }
     }
 
